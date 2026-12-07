@@ -1,9 +1,21 @@
 """IAM authorization review over six ordered stages.
 
-The principal is resolved, every explicit deny is scanned with case-insensitive
-action and wildcard resource matching, the identity policies must allow, the
-permissions boundary and the service control policies must both allow, and only
-then is the request decided.
+request -> identity -> deny -> allow -> guard -> decision.
+
+The request and the compiled document are validated first; the principal is
+resolved together with its attached policies, permissions boundary and SCP
+names.  Explicit Deny statements in identity policies and SCPs win over any
+Allow and stop the chain at the deny stage; NotAction/NotResource tables
+cover everything except their listed items.  The identity policies must
+contain a matching Allow (actions match case-insensitively, resources use
+exact names unless a wildcard expands).  Conditions are evaluated with exact
+case-sensitive key lookup, exact StringEquals, wildcard StringLike,
+case-insensitive Bool and existence/polarity Null.  The guard then requires
+the permissions boundary (when attached) and every referenced SCP to contain
+a matching Allow — the three sources are an intersection.  Only a guarded
+state is decided, and the digest binds account, principal, action and
+resource.  Every stop returns only the stages walked so far and carries no
+digest, handle or timestamp.
 """
 
 from __future__ import annotations
@@ -230,28 +242,50 @@ def resolve_identity(configured, request):
     return state
 
 
+def _glob(pattern, value, ignore_case=False):
+    """Anchored wildcard match where ``*`` spans any (possibly empty) run."""
+    if ignore_case:
+        pattern = pattern.lower()
+        value = value.lower()
+    pi = vi = 0
+    star_pi = star_vi = -1
+    while vi < len(value):
+        if pi < len(pattern) and pattern[pi] == "*":
+            star_pi, star_vi = pi, vi
+            pi += 1
+        elif pi < len(pattern) and pattern[pi] == value[vi]:
+            pi += 1
+            vi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            vi = star_vi + 1
+            star_vi += 1
+        else:
+            return False
+    while pi < len(pattern) and pattern[pi] == "*":
+        pi += 1
+    return pi == len(pattern)
+
+
 def _action_match(pattern, action):
-    left = pattern
-    right = action
-    if left == "*":
-        return True
-    if left.endswith("*"):
-        return right.startswith(left[:-1])
-    return right == left
+    # Action matching is case-insensitive; a '*' in the pattern expands to
+    # any action span (prefix patterns such as ``s3:Delete*`` included).
+    return _glob(pattern, action, ignore_case=True)
 
 
 def _resource_match(pattern, resource):
-    if pattern == "*":
-        return True
-    return resource.startswith(pattern.rstrip("*"))
+    # A resource pattern without a wildcard is a complete resource name and
+    # must compare exactly: a bare prefix never matches a longer resource
+    # name, and different resource names never count as a match.
+    if "*" not in pattern:
+        return pattern == resource
+    return _glob(pattern, resource)
 
 
 def _lookup(context, key):
-    low = key.lower()
-    for item, value in context.items():
-        if item.lower() == low:
-            return value
-    return None
+    # Condition keys are addressed by their exact name; keys that differ in
+    # case are different keys and must not alias each other.
+    return context.get(key)
 
 
 def _like(pattern, value):
@@ -259,21 +293,48 @@ def _like(pattern, value):
     return re.match(regex, value) is not None
 
 
+def _null_polarity_matches(candidate, present):
+    # The Null operator asks whether the key is absent (null) or present.
+    # Its value is a boolean polarity token compared ignoring case, matching
+    # the Bool comparison convention: "true" asserts absence, "false"
+    # asserts presence.
+    token = candidate.lower()
+    if token == "true":
+        return not present
+    if token == "false":
+        return present
+    return False
+
+
 def _condition_match(condition, context):
     for key, rule in condition.items():
-        if rule["operator"] == "Null":
+        operator = rule["operator"]
+        candidates = rule["values"]
+        if operator == "Null":
+            # Existence check only; a Null rule never falls through to the
+            # value lookup below and cannot be skipped.
+            present = key in context
+            if not any(_null_polarity_matches(candidate, present) for candidate in candidates):
+                return False
             continue
         value = _lookup(context, key)
         if value is None:
+            # Every non-Null operator requires the exact key to exist.
             return False
         matched = False
-        for candidate in rule["values"]:
-            if rule["operator"] == "StringEquals" and value == candidate:
-                matched = True
-            elif rule["operator"] == "StringLike" and value == candidate:
-                matched = True
-            elif rule["operator"] == "Bool" and value.lower() == candidate.lower():
-                matched = True
+        for candidate in candidates:
+            if operator == "StringEquals":
+                # Exact, case-sensitive full-string equality.
+                if value == candidate:
+                    matched = True
+            elif operator == "StringLike":
+                # Wildcard expansion against the pattern (case-sensitive).
+                if _like(candidate, value):
+                    matched = True
+            elif operator == "Bool":
+                # Boolean literals compare case-insensitively.
+                if value.lower() == candidate.lower():
+                    matched = True
         if not matched:
             return False
     return True
@@ -281,16 +342,26 @@ def _condition_match(condition, context):
 
 def _statement_matches(statement, body):
     if statement["action"]:
-        if not any(_action_match(item, body["action"]) for item in statement["action"]):
-            return False
+        action_ok = any(_action_match(item, body["action"]) for item in statement["action"])
     else:
-        pass
+        # NotAction declares every action EXCEPT the listed ones as in scope;
+        # the reverse table must be evaluated rather than skipped.
+        action_ok = not any(
+            _action_match(item, body["action"]) for item in statement["notAction"]
+        )
+    if not action_ok:
+        return False
     if statement["resource"]:
-        if not any(_resource_match(item, body["resource"]) for item in statement["resource"]):
-            return False
+        resource_ok = any(
+            _resource_match(item, body["resource"]) for item in statement["resource"]
+        )
     else:
-        if any(_resource_match(item, body["resource"]) for item in statement["notResource"]):
-            return False
+        # NotResource covers every resource except those listed.
+        resource_ok = not any(
+            _resource_match(item, body["resource"]) for item in statement["notResource"]
+        )
+    if not resource_ok:
+        return False
     return _condition_match(statement["condition"], body["context"])
 
 
@@ -336,25 +407,41 @@ def scan_allow(clean, request):
 
 
 def check_guard(allowed, request):
-    """The boundary and every SCP must allow the same request."""
+    """The boundary and every SCP must each allow the same request.
+
+    Identity allow, permissions boundary and service control policies are an
+    intersection: a missing allow in any guarding set stops the chain here.
+    An empty boundary / empty SCP list means that guard contributes no
+    constraint.
+    """
     if allowed.get("state") != "allowed":
         return allowed
     body = _request(request)
     boundary = allowed["identity"]["boundary"]
+    if boundary:
+        boundary_statements = allowed["policies"][boundary]
+        if not _has_effect(boundary_statements, body, "Allow"):
+            return _skip("guard", "boundary")
+    for scp_name in allowed["scps"]:
+        scp_statements = allowed["policies"][scp_name]
+        if not _has_effect(scp_statements, body, "Allow"):
+            return _skip("guard", "scp")
     state = dict(allowed)
     state.update({"state": "guarded", "stage": "guard", "stages": list(STAGES[:5])})
     return state
 
 
 def decide(guarded, now):
-    """Bind a permitted request to a digest and a handle."""
-    if guarded.get("state") not in ("guarded", "allowed"):
+    """Bind a guard-passed request to a digest and a handle."""
+    # Only a state that has passed the guard may reach the decision stage.
+    if guarded.get("state") != "guarded":
         return guarded
     stamp = _int(now, 0, 10 ** 9)
     body = guarded["request"]
     material = "|".join(
         [
             guarded["account"],
+            body["principal"],
             body["action"],
             body["resource"],
         ]
